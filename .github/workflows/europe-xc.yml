@@ -26,6 +26,11 @@ on:
         required: false
         type: string
 
+# issues: write lets a failed run open an issue, which GitHub notifies Diego about.
+permissions:
+  contents: read
+  issues: write
+
 jobs:
   build:
     name: Score ICON-EU and upload
@@ -97,3 +102,24 @@ jobs:
           done
           # Last, so the map never reads a manifest whose frames aren't there yet.
           upload latest.json
+
+      - name: Open an issue when this run fails
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Failing: $WORKFLOW"
+          # One open issue per job: later failures add a comment, so a broken job doesn't open one a day.
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "$WORKFLOW failed: $RUN_URL
+
+          Close this issue once the job runs green again; the next failure opens a new one."
+          fi
