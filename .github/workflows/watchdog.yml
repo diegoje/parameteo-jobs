@@ -1,0 +1,97 @@
+name: Watchdog
+
+# Hourly look at whether ParaMeteo's data is fresh, for what a failed run
+# can't show: a schedule that stopped firing, a pg_cron job in Supabase, the
+# home PC's flight import and OGN listener, or a job that "succeeds" with
+# nothing new. The app judges it (paragliding: src/lib/status/watchdog.ts,
+# GET /api/internal/watchdog): only systems the status page shows as Down,
+# or daily jobs with no good run in 30 hours.
+#
+# Something broken opens one issue, "Failing: Data freshness", and GitHub
+# notifies the repository owner (email and the mobile app). A changed list
+# adds a comment; an unchanged one stays quiet. All clear closes the issue.
+#
+# Prerequisites: the same APP_URL and INTERNAL_CRON_SECRET secrets as the
+# other workflows. Public repository, so the hourly runs cost no minutes.
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: watchdog
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask the app, then open, update or close the issue
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          INTERNAL_CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Failing: Data freshness"
+
+          status=$(curl -sSL --max-time 60 -o /tmp/watchdog.json -w "%{http_code}" \
+            "${APP_URL}/api/internal/watchdog" \
+            -H "x-internal-cron-secret: ${INTERNAL_CRON_SECRET}" || echo 000)
+          echo "HTTP $status"; cat /tmp/watchdog.json 2>/dev/null || true; echo
+
+          # Try once more before calling the app unreachable: one slow cold start is not news.
+          if [ "$status" != "200" ]; then
+            sleep 60
+            status=$(curl -sSL --max-time 60 -o /tmp/watchdog.json -w "%{http_code}" \
+              "${APP_URL}/api/internal/watchdog" \
+              -H "x-internal-cron-secret: ${INTERNAL_CRON_SECRET}" || echo 000)
+            echo "Retry: HTTP $status"
+          fi
+
+          if [ "$status" = "200" ] && jq -e '.problems | type == "array"' /tmp/watchdog.json >/dev/null; then
+            keys=$(jq -r '[.problems[].key] | join(",")' /tmp/watchdog.json)
+            list=$(jq -r '.problems[] | "- **\(.title)**: \(.detail)"' /tmp/watchdog.json)
+          else
+            keys="unreachable"
+            list="- **App**: the watchdog endpoint answered HTTP $status, so nothing could be checked."
+          fi
+
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+
+          if [ -z "$keys" ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "All clear again: $RUN_URL"
+            fi
+            echo "All clear"
+            exit 0
+          fi
+
+          body="$list
+
+          Status page: ${APP_URL}/en/status · this check: $RUN_URL
+          <!-- watchdog-keys: $keys -->"
+
+          if [ -z "$number" ]; then
+            gh issue create --title "$title" --body "Found by the hourly watchdog. It closes this issue by itself once everything is fresh again.
+
+          $body"
+          else
+            last=$(gh issue view "$number" --json body,comments \
+              --jq '([.body] + [.comments[].body]) | map(select(contains("watchdog-keys"))) | last // ""')
+            if ! grep -qF "<!-- watchdog-keys: $keys -->" <<<"$last"; then
+              gh issue comment "$number" --body "What is broken changed:
+
+          $body"
+            else
+              echo "Same problems as the last report; staying quiet"
+            fi
+          fi
