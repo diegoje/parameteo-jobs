@@ -181,5 +181,39 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(build.latest_run(dt.datetime(2026, 6, 21, 16, 40, tzinfo=dt.timezone.utc)), '2026062112')
 
 
+class TriangularGridTest(unittest.TestCase):
+    """DWD's files since December 2026: flat values on ICON's own cells, moved to the regular grid."""
+
+    def test_read_flat(self):
+        gid = eccodes.codes_grib_new_from_samples('GRIB2')
+        try:
+            eccodes.codes_set(gid, 'gridDefinitionTemplateNumber', build.UNSTRUCTURED)
+            eccodes.codes_set(gid, 'numberOfDataPoints', 3)
+            eccodes.codes_set_values(gid, np.array([1.0, 2.0, 3.0]))
+            message = eccodes.codes_get_message(gid)
+        finally:
+            eccodes.codes_release(gid)
+        values, grid = build.read_grib(message)
+        self.assertIsNone(grid)
+        self.assertEqual(values.tolist(), [1.0, 2.0, 3.0])
+
+    def test_regrid(self):
+        # Cells every 0.05 degrees over 0..2 E, 45..47 N, valued by their place.
+        lon, lat = np.meshgrid(np.arange(0, 2.001, 0.05), np.arange(45, 47.001, 0.05))
+        clat, clon = lat.ravel(), lon.ravel()
+        values = np.round(clon * 100) * 1000 + np.round(clat * 100)
+        regridder = build.Regridder(clat, clon)
+        field = regridder.apply(values)
+        self.assertEqual(field.shape, (build.REGULAR_NJ, build.REGULAR_NI))
+        self.assertEqual(regridder.grid.key(), (1377, 657, 29.5, -23.5))
+
+        def at(lon_e, lat_n):
+            return field[round((build.REGULAR_NORTH - lat_n) / build.REGULAR_STEP), round((lon_e - build.REGULAR_WEST) / build.REGULAR_STEP)]
+
+        self.assertEqual(at(1.0, 46.0), 100 * 1000 + 4600)
+        self.assertEqual(at(1.0625, 46.0625), 105 * 1000 + 4605, 'nearest cell')
+        self.assertTrue(np.isnan(at(10.0, 46.0)), 'outside the model')
+
+
 if __name__ == '__main__':
     unittest.main()
