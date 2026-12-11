@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
 Builds the outlook from a tiny synthetic ICON-EU run laid out like the DWD
-server (bz2 GRIB2, south-to-north rows, longitudes 0..360) and checks the
+server (plain GRIB2, south-to-north rows, longitudes 0..360) and checks the
 pixels and the manifest.
 
 Run with: python europe-xc/test_build.py
 """
 
-import bz2
 import datetime as dt
 import json
 import os
@@ -70,36 +69,44 @@ def grib(values_north_up):
         eccodes.codes_release(gid)
 
 
-def write(root, var, name, values):
-    folder = os.path.join(root, RUN[-2:], var.lower())
-    os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, name), 'wb') as handle:
-        handle.write(bz2.compress(grib(values)))
+RUN_DIR = f'{RUN[0:4]}-{RUN[4:6]}-{RUN[6:8]}T{RUN[8:10]}:00'
+
+
+def write(root, rel, values):
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as handle:
+        handle.write(grib(values))
+
+
+def single(var, step):
+    return f'{var}/r/{RUN_DIR}/s/PT{step:03d}H00M.grib2'
+
+
+def at_700(var, step):
+    return f'{var}/lvt1/100/lv1/70000/r/{RUN_DIR}/s/PT{step:03d}H00M.grib2'
 
 
 def fake_run(root):
     land = field(8)
     land[0:2, :] = 0  # the northern row pair is sea
-    write(root, 'HSURF', f'icon-eu_europe_regular-lat-lon_time-invariant_{RUN}_HSURF.grib2.bz2', field(0))
-    write(root, 'FR_LAND', f'icon-eu_europe_regular-lat-lon_time-invariant_{RUN}_FR_LAND.grib2.bz2', land)
+    write(root, single('HSURF', 0), field(0))
+    write(root, single('FR_LAND', 0), land)
     steps = set()
     for day in range(build.DAYS):
         for hour in build.FRAME_HOURS_UTC:
             steps.add(24 * day + hour)
             steps.add(24 * day + hour - build.RAIN_HOURS)
     for step in sorted(steps):
-        single = f'icon-eu_europe_regular-lat-lon_single-level_{RUN}_{step:03d}'
-        write(root, 'HTOP_DC', f'{single}_HTOP_DC.grib2.bz2', field(1))
-        write(root, 'HBAS_CON', f'{single}_HBAS_CON.grib2.bz2', field(2))
-        write(root, 'CAPE_ML', f'{single}_CAPE_ML.grib2.bz2', field(3))
-        write(root, 'CLCT', f'{single}_CLCT.grib2.bz2', field(4))
-        pressure = f'icon-eu_europe_regular-lat-lon_pressure-level_{RUN}_{step:03d}_700'
-        write(root, 'U', f'{pressure}_U.grib2.bz2', field(6))
-        write(root, 'V', f'{pressure}_V.grib2.bz2', field(7))
+        write(root, single('HTOP_DC', step), field(1))
+        write(root, single('HBAS_CON', step), field(2))
+        write(root, single('CAPE_ML', step), field(3))
+        write(root, single('CLCT', step), field(4))
+        write(root, at_700('U', step), field(6))
+        write(root, at_700('V', step), field(7))
     # Totals grow steadily at the scenario's rain; hourly to +78 h, then every third hour, as DWD writes them.
     for step in list(range(1, build.HOURLY_UNTIL_STEP + 1)) + list(range(81, build.LAST_STEP + 1, 3)):
-        single = f'icon-eu_europe_regular-lat-lon_single-level_{RUN}_{step:03d}'
-        write(root, 'TOT_PREC', f'{single}_TOT_PREC.grib2.bz2', field(5) / build.RAIN_HOURS * step)
+        write(root, single('TOT_PREC', step), field(5) / build.RAIN_HOURS * step)
 
 
 class BuildTest(unittest.TestCase):
@@ -172,6 +179,40 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(build.latest_run(dt.datetime(2026, 6, 21, 3, 0, tzinfo=dt.timezone.utc)), '2026062012')
         self.assertEqual(build.latest_run(dt.datetime(2026, 6, 21, 5, 0, tzinfo=dt.timezone.utc)), '2026062100')
         self.assertEqual(build.latest_run(dt.datetime(2026, 6, 21, 16, 40, tzinfo=dt.timezone.utc)), '2026062112')
+
+
+class TriangularGridTest(unittest.TestCase):
+    """DWD's files since December 2026: flat values on ICON's own cells, moved to the regular grid."""
+
+    def test_read_flat(self):
+        gid = eccodes.codes_grib_new_from_samples('GRIB2')
+        try:
+            eccodes.codes_set(gid, 'gridDefinitionTemplateNumber', build.UNSTRUCTURED)
+            eccodes.codes_set(gid, 'numberOfDataPoints', 3)
+            eccodes.codes_set_values(gid, np.array([1.0, 2.0, 3.0]))
+            message = eccodes.codes_get_message(gid)
+        finally:
+            eccodes.codes_release(gid)
+        values, grid = build.read_grib(message)
+        self.assertIsNone(grid)
+        self.assertEqual(values.tolist(), [1.0, 2.0, 3.0])
+
+    def test_regrid(self):
+        # Cells every 0.05 degrees over 0..2 E, 45..47 N, valued by their place.
+        lon, lat = np.meshgrid(np.arange(0, 2.001, 0.05), np.arange(45, 47.001, 0.05))
+        clat, clon = lat.ravel(), lon.ravel()
+        values = np.round(clon * 100) * 1000 + np.round(clat * 100)
+        regridder = build.Regridder(clat, clon)
+        field = regridder.apply(values)
+        self.assertEqual(field.shape, (build.REGULAR_NJ, build.REGULAR_NI))
+        self.assertEqual(regridder.grid.key(), (1377, 657, 29.5, -23.5))
+
+        def at(lon_e, lat_n):
+            return field[round((build.REGULAR_NORTH - lat_n) / build.REGULAR_STEP), round((lon_e - build.REGULAR_WEST) / build.REGULAR_STEP)]
+
+        self.assertEqual(at(1.0, 46.0), 100 * 1000 + 4600)
+        self.assertEqual(at(1.0625, 46.0625), 105 * 1000 + 4605, 'nearest cell')
+        self.assertTrue(np.isnan(at(10.0, 46.0)), 'outside the model')
 
 
 if __name__ == '__main__':

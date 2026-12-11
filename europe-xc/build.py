@@ -30,14 +30,18 @@ Usage:
 Without --run it takes the latest 00 or 12 UTC run. A 12 UTC run starts
 at that day's 15 UTC frame.
 
-The source defaults to https://opendata.dwd.de/weather/nwp/icon-eu/grib.
-A local directory with the same layout works too (used by the tests).
+The source defaults to https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p,
+DWD's open data layout since December 2026: plain GRIB2, one folder per
+variable, level, run and step, on the model's own triangular grid. Fields
+are moved to the 0.0625 degree grid DWD published before (nearest model
+cell), so the frames keep the size and bounds the app knows. A local
+directory with the same layout works too (used by the tests), on either
+grid.
 
 Data: Deutscher Wetterdienst (DWD), ICON-EU, CC BY 4.0.
 """
 
 import argparse
-import bz2
 import datetime as dt
 import io
 import json
@@ -47,9 +51,10 @@ import urllib.request
 
 import numpy as np
 import eccodes
+from scipy.spatial import cKDTree
 from PIL import Image
 
-DWD_SOURCE = 'https://opendata.dwd.de/weather/nwp/icon-eu/grib'
+DWD_SOURCE = 'https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p'
 DAYS = 5
 # Frames in UTC: 11, 14 and 17 h in Swiss summer time, 10, 13 and 16 h in winter.
 # ICON-EU writes every hour to +78 h and every third hour after, so these
@@ -57,6 +62,14 @@ DAYS = 5
 FRAME_HOURS_UTC = [9, 12, 15]
 # Rain rate is the precipitation of the three hours up to the frame.
 RAIN_HOURS = 3
+# GRIB2 grid template of ICON's triangular grid, where DWD's files come since December 2026.
+UNSTRUCTURED = 101
+# The regular grid DWD published ICON-EU on before: 0.0625 degrees, 23.5 W to 62.5 E, 29.5 to 70.5 N.
+REGULAR_NI, REGULAR_NJ = 1377, 657
+REGULAR_WEST, REGULAR_NORTH, REGULAR_STEP = -23.5, 70.5, 0.0625
+EARTH_RADIUS_KM = 6371.0
+# ICON-EU cells are about 6.5 km apart: a point further than this from any cell is outside the model.
+MAX_CELL_GAP_KM = 10.0
 SINGLE = ['HTOP_DC', 'HBAS_CON', 'CAPE_ML', 'CLCT', 'TOT_PREC']
 RAIN_MM_PER_H = 0.3
 STORM_CAPE = 1200.0
@@ -142,15 +155,19 @@ class Grid:
 
 
 def read_grib(data):
-    """First message of a GRIB2 file as a north-up 2D array (NaN for missing) and its grid."""
+    """First message of a GRIB2 file as a north-up 2D array (NaN for missing) and its grid.
+
+    On the model's triangular grid it returns the flat values and no grid."""
     gid = eccodes.codes_new_from_message(data)
     try:
-        ni = eccodes.codes_get(gid, 'Ni')
-        nj = eccodes.codes_get(gid, 'Nj')
         missing = eccodes.codes_get(gid, 'missingValue')
         # Points masked by the bitmap come back as missingValue.
         values = eccodes.codes_get_values(gid).astype(np.float64)
         values[values == missing] = np.nan
+        if eccodes.codes_get(gid, 'gridDefinitionTemplateNumber') == UNSTRUCTURED:
+            return values, None
+        ni = eccodes.codes_get(gid, 'Ni')
+        nj = eccodes.codes_get(gid, 'Nj')
         grid = Grid(
             ni, nj,
             eccodes.codes_get(gid, 'latitudeOfFirstGridPointInDegrees'),
@@ -171,13 +188,47 @@ def read_grib(data):
     return field, grid
 
 
+def unit_vectors(lat, lon):
+    lat, lon = np.radians(lat), np.radians(lon)
+    return np.column_stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)])
+
+
+class Regridder:
+    """Nearest model cell for each point of the regular ICON-EU grid; NaN outside the model."""
+
+    def __init__(self, clat, clon):
+        lats = REGULAR_NORTH - REGULAR_STEP * np.arange(REGULAR_NJ)
+        lons = REGULAR_WEST + REGULAR_STEP * np.arange(REGULAR_NI)
+        lon2, lat2 = np.meshgrid(lons, lats)
+        cells = np.isfinite(clat) & np.isfinite(clon)
+        numbers = np.flatnonzero(cells)
+        tree = cKDTree(unit_vectors(clat[cells], clon[cells]))
+        distance, nearest = tree.query(unit_vectors(lat2.ravel(), lon2.ravel()))
+        shape = (REGULAR_NJ, REGULAR_NI)
+        self.index = numbers[nearest].reshape(shape)
+        self.outside = (distance * EARTH_RADIUS_KM > MAX_CELL_GAP_KM).reshape(shape)
+        self.grid = Grid(
+            REGULAR_NI, REGULAR_NJ,
+            REGULAR_NORTH, REGULAR_NORTH - REGULAR_STEP * (REGULAR_NJ - 1),
+            REGULAR_WEST, REGULAR_WEST + REGULAR_STEP * (REGULAR_NI - 1),
+            False,
+        )
+
+    def apply(self, values):
+        field = values[self.index]
+        field[self.outside] = np.nan
+        return field
+
+
 class Source:
     def __init__(self, base, run):
         self.base = base.rstrip('/')
         self.run = run
-        self.hour = run[-2:]
+        # Run folders are named by the run's start, e.g. 2026-12-11T00:00.
+        self.run_dir = f'{run[0:4]}-{run[4:6]}-{run[6:8]}T{run[8:10]}:00'
         # Total precipitation by step: one frame's total is the next frame's start.
         self._rain = {}
+        self._regridder = None
 
     def _get(self, rel):
         if self.base.startswith('http'):
@@ -194,17 +245,25 @@ class Source:
             self._rain[step] = self._single(var, step)
         return self._rain[step]
 
+    def _read(self, rel):
+        field, grid = read_grib(self._get(rel))
+        if grid is not None:
+            return field, grid
+        if self._regridder is None:
+            clat, _ = read_grib(self._get(f'CLAT/r/{self.run_dir}/s/PT000H00M.grib2'))
+            clon, _ = read_grib(self._get(f'CLON/r/{self.run_dir}/s/PT000H00M.grib2'))
+            self._regridder = Regridder(clat, clon)
+        return self._regridder.apply(field), self._regridder.grid
+
     def _single(self, var, step):
-        name = f'icon-eu_europe_regular-lat-lon_single-level_{self.run}_{step:03d}_{var}.grib2.bz2'
-        return read_grib(bz2.decompress(self._get(f'{self.hour}/{var.lower()}/{name}')))
+        return self._read(f'{var}/r/{self.run_dir}/s/PT{step:03d}H00M.grib2')
 
     def pressure(self, var, level, step):
-        name = f'icon-eu_europe_regular-lat-lon_pressure-level_{self.run}_{step:03d}_{level}_{var}.grib2.bz2'
-        return read_grib(bz2.decompress(self._get(f'{self.hour}/{var.lower()}/{name}')))
+        # Levels are in pascals: 700 hPa is 70000.
+        return self._read(f'{var}/lvt1/100/lv1/{level * 100}/r/{self.run_dir}/s/PT{step:03d}H00M.grib2')
 
     def invariant(self, var):
-        name = f'icon-eu_europe_regular-lat-lon_time-invariant_{self.run}_{var}.grib2.bz2'
-        return read_grib(bz2.decompress(self._get(f'{self.hour}/{var.lower()}/{name}')))
+        return self._read(f'{var}/r/{self.run_dir}/s/PT000H00M.grib2')
 
 
 # ------------------------------------------------------------------- main --
