@@ -30,14 +30,15 @@ Usage:
 Without --run it takes the latest 00 or 12 UTC run. A 12 UTC run starts
 at that day's 15 UTC frame.
 
-The source defaults to https://opendata.dwd.de/weather/nwp/icon-eu/grib.
-A local directory with the same layout works too (used by the tests).
+The source defaults to https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p,
+DWD's open data layout since December 2026 (plain GRIB2, one folder per
+variable, level, run and step). A local directory with the same layout
+works too (used by the tests).
 
 Data: Deutscher Wetterdienst (DWD), ICON-EU, CC BY 4.0.
 """
 
 import argparse
-import bz2
 import datetime as dt
 import io
 import json
@@ -49,7 +50,7 @@ import numpy as np
 import eccodes
 from PIL import Image
 
-DWD_SOURCE = 'https://opendata.dwd.de/weather/nwp/icon-eu/grib'
+DWD_SOURCE = 'https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p'
 DAYS = 5
 # Frames in UTC: 11, 14 and 17 h in Swiss summer time, 10, 13 and 16 h in winter.
 # ICON-EU writes every hour to +78 h and every third hour after, so these
@@ -175,7 +176,8 @@ class Source:
     def __init__(self, base, run):
         self.base = base.rstrip('/')
         self.run = run
-        self.hour = run[-2:]
+        # Run folders are named by the run's start, e.g. 2026-12-11T00:00.
+        self.run_dir = f'{run[0:4]}-{run[4:6]}-{run[6:8]}T{run[8:10]}:00'
         # Total precipitation by step: one frame's total is the next frame's start.
         self._rain = {}
 
@@ -195,16 +197,14 @@ class Source:
         return self._rain[step]
 
     def _single(self, var, step):
-        name = f'icon-eu_europe_regular-lat-lon_single-level_{self.run}_{step:03d}_{var}.grib2.bz2'
-        return read_grib(bz2.decompress(self._get(f'{self.hour}/{var.lower()}/{name}')))
+        return read_grib(self._get(f'{var}/r/{self.run_dir}/s/PT{step:03d}H00M.grib2'))
 
     def pressure(self, var, level, step):
-        name = f'icon-eu_europe_regular-lat-lon_pressure-level_{self.run}_{step:03d}_{level}_{var}.grib2.bz2'
-        return read_grib(bz2.decompress(self._get(f'{self.hour}/{var.lower()}/{name}')))
+        # Levels are in pascals: 700 hPa is 70000.
+        return read_grib(self._get(f'{var}/lvt1/100/lv1/{level * 100}/r/{self.run_dir}/s/PT{step:03d}H00M.grib2'))
 
     def invariant(self, var):
-        name = f'icon-eu_europe_regular-lat-lon_time-invariant_{self.run}_{var}.grib2.bz2'
-        return read_grib(bz2.decompress(self._get(f'{self.hour}/{var.lower()}/{name}')))
+        return read_grib(self._get(f'{var}/r/{self.run_dir}/s/PT000H00M.grib2'))
 
 
 # ------------------------------------------------------------------- main --
