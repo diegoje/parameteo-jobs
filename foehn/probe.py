@@ -37,8 +37,8 @@ feats = search('U', 'P0DT06H00M00S')
 for f in feats: print(f['id'], f['properties']['forecast:reference_datetime'])
 latest = feats[-1]
 u = href(latest)
-req = urllib.request.Request(u, method='HEAD'); r = urllib.request.urlopen(req, timeout=60); print('HEAD', dict(r.headers))
-req = urllib.request.Request(u, headers={'Range': 'bytes=0-99'}); r = urllib.request.urlopen(req, timeout=60); print('RANGE', r.status, r.headers.get('Content-Range'), len(r.read()))
+
+req = urllib.request.Request(u, headers={'Range': 'bytes=0-99'}); r = urllib.request.urlopen(req, timeout=60); print('RANGE', r.status, dict(r.headers), len(r.read()))
 t = time.time(); data = urllib.request.urlopen(u, timeout=300).read(); print('download s', time.time() - t)
 describe(data, 'U +6h')
 ref = latest['properties']['forecast:reference_datetime']
