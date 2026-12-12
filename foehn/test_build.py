@@ -47,6 +47,13 @@ def test_decoder_matches_eccodes():
     assert np.allclose(got, expected[cells], atol=1e-6), (got, expected[cells])
 
 
+def test_clusters_trade_requests_for_bytes():
+    near = np.array([10, 20, 30])
+    assert build.clusters(near) == [[10, 30]]
+    far = np.array([10, 900_000])           # 1.8 MB apart: two reads beat one
+    assert build.clusters(far) == [[10, 10], [900_000, 900_000]]
+
+
 def test_negative_scale_factors():
     values = np.linspace(-0.004, 0.009, 300)    # small numbers force a negative binary scale
     msg, expected = grib_message(values)

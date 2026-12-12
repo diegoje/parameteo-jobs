@@ -52,7 +52,7 @@ SINGLE = ('VMAX_10M',)
 STEPS = 34                 # lead times 0..33 h
 TOP_M = 5500               # model levels whose middle sits above this everywhere are not read
 VALLEY_RADIUS_M = 4000     # the valley floor: the lowest cell this close to the launch
-CLUSTER_GAP = 200_000      # cells; a read costs about as much as 400 KB, so closer cells share one
+READ_COST_BYTES = 150_000  # one more range request costs about as long as this many bytes
 WORKERS = 48
 
 CREST_HPA = 700
@@ -120,8 +120,12 @@ def decode(header, raw, index_from):
     return lambda idx: values[np.asarray(idx) - index_from]
 
 
-def clusters(cells, gap=CLUSTER_GAP):
-    """Sorted unique cell indices grouped into [first, last] runs."""
+def clusters(cells, gap=None):
+    """Sorted unique cell indices grouped into [first, last] runs. Without a
+    gap, picks the one that costs least: fewer requests against fewer bytes."""
+    if gap is None:
+        options = [clusters(cells, g) for g in (1024, 4096, 16384, 65536, 262144, 2 ** 21)]
+        return min(options, key=lambda runs: len(runs) * READ_COST_BYTES + 2 * sum(b - a + 1 for a, b in runs))
     out = []
     for c in cells:
         if out and c - out[-1][1] <= gap:
