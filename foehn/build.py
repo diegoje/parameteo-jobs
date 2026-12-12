@@ -52,8 +52,8 @@ SINGLE = ('VMAX_10M',)
 STEPS = 34                 # lead times 0..33 h
 TOP_M = 5500               # model levels whose middle sits above this everywhere are not read
 VALLEY_RADIUS_M = 4000     # the valley floor: the lowest cell this close to the launch
-CLUSTER_GAP = 32768        # cells; closer needed cells are read in one range
-WORKERS = 24
+CLUSTER_GAP = 200_000      # cells; a read costs about as much as 400 KB, so closer cells share one
+WORKERS = 48
 
 CREST_HPA = 700
 CREST_MIN_KMH = 30.0       # same as foehnCrestWind in the app's config.ts
@@ -370,7 +370,7 @@ def classify(z, u, v, t, p, side, floor):
 
 # ---------------------------------------------------------------- the run
 
-def build(sites, collection, force_run=None, log=print):
+def build(sites, collection, force_run=None, log=lambda *a: print(*a, flush=True)):
     started = time.time()
     ref, files = latest_complete_run(collection, force_run)
     log(f'run {ref}')
@@ -396,29 +396,37 @@ def build(sites, collection, force_run=None, log=print):
     # Check once that message k is model level k+1 before trusting the order.
     check_order(files['U'][0], levels[0])
 
-    def step_fields(step):
-        out = {}
-        for var in MULTI:
-            g = RemoteGrib(files[var][step])
-            out[var] = np.array([g.read(k, runs, cells) for k in levels])     # (levels, cells), top down
-        out['VMAX_10M'] = RemoteGrib(files['VMAX_10M'][step]).read(0, runs, cells)
-        return step, out
+    # Every (lead time, variable, level) is a few small reads; one flat pool keeps them all in flight.
+    with ThreadPoolExecutor(WORKERS) as pool:
+        keys = [(step, var) for step in range(STEPS) for var in MULTI + SINGLE]
+        gribs = dict(zip(keys, pool.map(lambda k: RemoteGrib(files[k[1]][k[0]]), keys)))
+        log(f'{len(gribs)} files opened ({time.time() - started:.0f} s)')
+        tasks = [(step, var, li) for step in range(STEPS) for var in MULTI for li in range(len(levels))]
+        tasks += [(step, var, None) for step in range(STEPS) for var in SINGLE]
+        values = pool.map(lambda t: gribs[t[0], t[1]].read(levels[t[2]] if t[2] is not None else 0, runs, cells), tasks)
+        fields = {}
+        for (step, var, li), v in zip(tasks, values):
+            f = fields.setdefault(step, {})
+            if li is None:
+                f[var] = v
+            else:
+                f.setdefault(var, np.empty((len(levels), len(cells))))[li] = v
+    log(f'{len(tasks)} fields read ({time.time() - started:.0f} s)')
 
     run_time = dt.datetime.fromisoformat(ref.replace('Z', '+00:00'))
     rows = []
-    with ThreadPoolExecutor(8) as pool:
-        for step, f in pool.map(step_fields, range(STEPS)):
-            valid = (run_time + dt.timedelta(hours=step)).strftime('%Y-%m-%dT%H:%M:%SZ')
-            for s, cell in zip(sites, valley):
-                j = col[cell]
-                z = full[levels, j][::-1]
-                res = classify(z, f['U'][::-1, j], f['V'][::-1, j], f['T'][::-1, j], f['P'][::-1, j], s['side'], float(hsurf[cell]))
-                if res is None:
-                    continue
-                rows.append({'siteSlug': s['slug'], 'validAt': valid, 'state': res['state'], 'base': res['base'],
-                             'crestSpeed': res['crestSpeed'], 'crestDeg': res['crestDeg'],
-                             'valleyGust': round(float(f['VMAX_10M'][j]) * 3.6), 'floor': round(float(hsurf[cell]))})
-            log(f'step {step}: done ({time.time() - started:.0f} s)')
+    for step in range(STEPS):
+        f = fields[step]
+        valid = (run_time + dt.timedelta(hours=step)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        for s, cell in zip(sites, valley):
+            j = col[cell]
+            z = full[levels, j][::-1]
+            res = classify(z, f['U'][::-1, j], f['V'][::-1, j], f['T'][::-1, j], f['P'][::-1, j], s['side'], float(hsurf[cell]))
+            if res is None:
+                continue
+            rows.append({'siteSlug': s['slug'], 'validAt': valid, 'state': res['state'], 'base': res['base'],
+                         'crestSpeed': res['crestSpeed'], 'crestDeg': res['crestDeg'],
+                         'valleyGust': round(float(f['VMAX_10M'][j]) * 3.6), 'floor': round(float(hsurf[cell]))})
     return ref, rows
 
 

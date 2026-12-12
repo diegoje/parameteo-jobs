@@ -14,7 +14,18 @@ jobs:
         with: { python-version: '3.11' }
       - run: pip install -r foehn/requirements.txt
       - run: python foehn/test_build.py
-      - run: python foehn/build.py --sites foehn/sample-sites.json --out rows.json
+      - run: |
+          python - <<'PY'
+          import json
+          sites = json.load(open('foehn/sample-sites.json'))
+          for i in range(20):
+              for j in range(20):
+                  lat, lon = 45.9 + i * 0.06, 6.9 + j * 0.18
+                  side = 'north' if lat > 46.45 else 'south'
+                  sites.append({'slug': f'grid-{i}-{j}', 'latitude': lat, 'longitude': lon, 'altitude_m': 1500, 'side': side})
+          json.dump(sites, open('sites.json', 'w'))
+          PY
+      - run: time python foehn/build.py --sites sites.json --out rows.json
       - run: |
           python - <<'PY'
           import json, collections
@@ -22,6 +33,7 @@ jobs:
           by = collections.defaultdict(list)
           for r in d['rows']: by[r['siteSlug']].append(r)
           for slug, rows in by.items():
+              if slug.startswith('grid-'): continue
               print(slug, 'floor', rows[0]['floor'])
               print('  ' + ' '.join(f"{r['validAt'][11:13]}{r['state'][0]}{r['crestSpeed']}/{r['crestDeg']}" + (f"@{r['base']}" if r['base'] is not None else '') for r in rows))
           PY
