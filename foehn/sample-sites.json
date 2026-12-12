@@ -1,0 +1,12 @@
+[
+  {"slug": "amisbuehl", "latitude": 46.711, "longitude": 7.879, "altitude_m": 1350, "side": "north"},
+  {"slug": "niesen", "latitude": 46.646, "longitude": 7.651, "altitude_m": 2330, "side": "north"},
+  {"slug": "grindelwald-first", "latitude": 46.659, "longitude": 8.054, "altitude_m": 2160, "side": "north"},
+  {"slug": "engelberg-brunni", "latitude": 46.836, "longitude": 8.413, "altitude_m": 1860, "side": "north"},
+  {"slug": "haldi-altdorf", "latitude": 46.861, "longitude": 8.668, "altitude_m": 1080, "side": "north"},
+  {"slug": "brambrueesch-chur", "latitude": 46.823, "longitude": 9.508, "altitude_m": 1600, "side": "north"},
+  {"slug": "fiesch-kuehboden", "latitude": 46.418, "longitude": 8.124, "altitude_m": 2200, "side": "north"},
+  {"slug": "cimetta", "latitude": 46.201, "longitude": 8.791, "altitude_m": 1650, "side": "south"},
+  {"slug": "monte-lema", "latitude": 46.042, "longitude": 8.833, "altitude_m": 1600, "side": "south"},
+  {"slug": "monte-generoso", "latitude": 45.931, "longitude": 9.020, "altitude_m": 1600, "side": "south"}
+]
